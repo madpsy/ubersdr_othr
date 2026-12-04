@@ -247,6 +247,7 @@ const f64 RATE_MIN = 15, RATE_MAX = 100;
 const f64 ACQ_PEAK = 0.5, ACQ_BASE = 0.2, OFF_RATIO = 0.5, HOLD_SCORE = 0.15;
 const int CONFIRM = 3, RELEASE_STEPS = 12, BURST_RELEASE_STEPS = 32;
 const f32 WEIGHT_MAX = 1;
+const f64 FRAME_GATE = 0.2; /* a frame's estimate explains this much of the frame, or is scaled down */
 
 /* ------------------------------------------------------------------- core */
 
@@ -709,6 +710,25 @@ void stage_frame(Core *o, Stage &s, bool first, bool active) {
         if (s.eid[ws] == jw && s.live) {
             const f32 *Wr = s.Er + (size_t)ws * n, *Wi = s.Ei + (size_t)ws * n;
             f32 *fr = o->fr, *fi = o->fi;
+            /* The weights are a second's worth of evidence, so for a while
+             * after the radar goes - it stopped, or the dial left it - they
+             * still say "subtract"; and the comb, built from the sweeps just
+             * past, still has a radar to offer. Subtracting it from audio with
+             * no radar in it *adds* one. This frame's own agreement with its
+             * estimate has no such memory: an estimate that explains nothing
+             * of this frame is not used on it. */
+            f32 gate = 1;
+            const int zj = (int)(jw & (ZFRAMES - 1));
+            if (o->zid[zj] == jw) {
+                const f32 *Yr = o->Zr + (size_t)zj * n, *Yi = o->Zi + (size_t)zj * n;
+                f64 num = 0, den = 0;
+                for (int b = 0; b < nb; b++) {
+                    num += Yr[b] * Wr[b] + Yi[b] * Wi[b];
+                    den += Wr[b] * Wr[b] + Wi[b] * Wi[b];
+                }
+                const f64 rho = den > 0 ? num / den : 0;
+                gate = (f32)(rho <= 0 ? 0 : rho >= FRAME_GATE ? 1 : rho / FRAME_GATE);
+            }
             for (int b = 0; b < nb; b++) {
                 const int lo = b > 0 ? b - 1 : b, hi = b < nb - 1 ? b + 1 : b;
                 f32 num = 0, den = 0;
@@ -716,8 +736,8 @@ void stage_frame(Core *o, Stage &s, bool first, bool active) {
                 f32 w = den > 0 ? num / den : 0;
                 if (w < 0) w = 0;
                 if (w > WEIGHT_MAX) w = WEIGHT_MAX;
-                fr[b] = w * Wr[b];
-                fi[b] = w * Wi[b];
+                fr[b] = gate * w * Wr[b];
+                fi[b] = gate * w * Wi[b];
             }
             for (int b = nb; b < n; b++) fr[b] = fi[b] = 0;
             o->fft.inverse(fr, fi);
@@ -744,7 +764,13 @@ void advance(Core *o) {
         Stage &s = o->st[p];
         const CRing &src = p == 0 ? o->z : o->st[0].out;
         const int64_t srcN = p == 0 ? o->zN : o->st[0].outN;
-        const bool on = p == 0 ? (o->locked != 0 || s.estN < o->combUntil) : active;
+        /* Locked: every sample gets an estimate. After a reset: only the
+         * samples that were already in hand, in both passes - the second
+         * pass's comb reaches back into the first's estimate, and left running
+         * it would go on predicting the old radar into the new frequency's
+         * audio for as many sweeps as it has taps. */
+        (void)active;
+        const bool on = o->locked != 0 || s.estN < o->combUntil;
         while (s.estN + o->combAhead < srcN) {
             f32 er = 0, ei = 0;
             if (on && s.estN > 0) {

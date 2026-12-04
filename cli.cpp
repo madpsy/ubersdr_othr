@@ -26,6 +26,7 @@
  *   --lookahead S   seconds of future the comb may use (0.2)
  *   --ahead N       frames of future the weights may use (1)
  *   --past N        past sweeps in the template (8)
+ *   --reset-at S    call othr_reset S seconds in, as a retune does
  *   --block N       samples per call (1024)
  */
 #include <chrono>
@@ -173,6 +174,7 @@ int main(int argc, char **argv) {
     float lookahead = 0.2f, raw = 0;
     int ahead = 1, past = 8, passes = 2, block = 1024, makeup = 0, bench = 0, quiet = 0, iq = 0;
     const char *status = 0, *inPath = 0, *outPath = 0;
+    double resetAt = -1; /* --reset-at SEC: othr_reset part-way through, as a retune does */
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         const bool more = i + 1 < argc;
@@ -183,6 +185,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--block") && more) block = atoi(argv[++i]);
         else if (!strcmp(a, "--status") && more) status = argv[++i];
         else if (!strcmp(a, "--raw") && more) raw = (float)atof(argv[++i]);
+        else if (!strcmp(a, "--reset-at") && more) resetAt = atof(argv[++i]);
         else if (!strcmp(a, "--fast")) passes = 1;
         else if (!strcmp(a, "--iq")) iq = 1;
         else if (!strcmp(a, "--makeup")) makeup = 1;
@@ -250,6 +253,7 @@ int main(int argc, char **argv) {
             ib[i] = pos + i < in.x.size() ? in.x[pos + i] : 0;
             if (iq) qb[i] = pos + i < in.q.size() ? in.q[pos + i] : 0;
         }
+        if (resetAt >= 0 && pos / fs >= resetAt) { othr_reset(o); resetAt = -1; }
         othr_process(o, n);
         memcpy(out.data() + pos, othr_out(o), n * sizeof(float));
         if (iq) memcpy(outq.data() + pos, othr_out_q(o), n * sizeof(float));

@@ -186,6 +186,26 @@ t('a retune off a radar: the radar still in the delay line is taken out, not pla
     for (let i = at + 4 * RATE; i < n; i++) assert.strictEqual(out[i], x[i], `sample ${i}`);
 });
 
+t('when the radar goes, none is put into the audio that follows', async () => {
+    // The comb is built from the sweeps just past, and the weights from a
+    // second of evidence: left alone, both go on subtracting a radar that is
+    // no longer there, which adds one. Whether or not anybody says so, and
+    // whenever they say it.
+    const n = 10 * RATE, at = 6 * RATE;
+    const v = voice(n, 0.05);
+    const r = radar(n, 40, Math.sqrt(2 * 10 * power(v, 0, n)), 0, at);
+    const x = add(v, r);
+    const radarP = power(r, at - RATE, at);
+    for (const when of [null, 0, 1024, 3072]) {
+        let did = when === null;
+        const { out } = await run(x, {}, (pr, pos) => { if (!did && pos >= at + when) { did = true; pr.reset(); } });
+        let err = 0;
+        for (let i = at; i < at + Math.floor(0.3 * RATE); i++) err += (out[i] - x[i]) ** 2;
+        const added = db(err / Math.floor(0.3 * RATE) / radarP);
+        assert.ok(added < -12, `reset ${when === null ? 'never' : `${when} samples after`}: ${added.toFixed(1)} dB of radar added`);
+    }
+});
+
 t('a retune within a radar: it is taken back in under a second', async () => {
     const n = 10 * RATE, at = 5 * RATE;
     const v = voice(n, 0.05);
