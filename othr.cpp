@@ -983,6 +983,7 @@ struct Iq {
     CRing est;
     int64_t estN;
     int delay;          /* samples before a frame of estimate can be made */
+    int whole;          /* the stream is narrower than a radar: one core, on all of it */
     int passes;
     f32 lookahead;
     int weightAhead, past;
@@ -1059,6 +1060,12 @@ bool iq_init(Othr *o, f32 lookahead_s, int weight_ahead, int past, int passes) {
         q->ch[c].oi = alloc<f32>(q->Mh);
         if (!q->ch[c].or_ || !q->ch[c].oi) return false;
     }
+    /* A 12 kHz stream is narrower than any radar. One that is there fills it
+     * edge to edge, so there is no quiet part of the band to measure it
+     * against and the detector would never see it. Such a stream gets one core
+     * on the whole of it, always, and the core's tracker says whether what is
+     * in it repeats. */
+    q->whole = fs <= 24000;
     q->detEvery = (int)(0.5 * fs / q->Nh + 0.5);
     if (q->detEvery < 1) q->detEvery = 1;
 
@@ -1117,6 +1124,10 @@ void iq_assign(Othr *o, Channel &c, f64 lo, f64 hi, f64 bw) {
 
 void iq_detect(Othr *o) {
     Iq *q = o->q;
+    if (q->whole) {
+        if (!q->ch[0].active) iq_assign(o, q->ch[0], -0.425 * o->fs, 0.425 * o->fs, 0);
+        return;
+    }
     const int N = q->N;
     const f64 df = o->fs / N;
     /* In order of frequency, smoothed over about 1 kHz. */
@@ -1237,7 +1248,7 @@ void iq_analyse(Othr *o) {
         for (int done = 0; done < Mh; done += hop) core_run(ch.core, Mh - done < hop ? Mh - done : hop);
     }
     q->aFrame++;
-    if (++q->sinceDet >= q->detEvery) {
+    if (++q->sinceDet >= q->detEvery || (q->whole && !q->ch[0].active)) {
         q->sinceDet = 0;
         iq_detect(o);
     }

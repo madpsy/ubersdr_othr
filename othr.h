@@ -64,7 +64,7 @@ enum {
     OTHR_RADAR_SCORE = 1,
     OTHR_RADAR_LOCKED_S = 2,
     OTHR_RADAR_CENTRE_HZ = 3, /* IQ: where it is, from the centre of the stream */
-    OTHR_RADAR_WIDTH_HZ = 4,  /* IQ: how wide, 6 dB down */
+    OTHR_RADAR_WIDTH_HZ = 4,  /* IQ: how wide, 6 dB down; 0 when it fills a narrow stream edge to edge */
 };
 
 int othr_abi(void);

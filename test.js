@@ -343,4 +343,49 @@ t('IQ: the two builds agree bit for bit', async () => {
     assert.deepStrictEqual(Array.from(a.q), Array.from(b.q));
 });
 
+t('IQ at 12 kHz: a radar that fills the whole stream is still found and removed', async () => {
+    // The default IQ mode. A radar is wider than this stream, so there is no
+    // part of the band without it to measure it against.
+    const fs = 12000, n = 10 * fs;
+    const ci = new Float32Array(n), cq = new Float32Array(n), i = new Float32Array(n), q = new Float32Array(n);
+    for (let k = 0; k < n; k++) {
+        ci[k] = 0.02 * rnd(); cq[k] = 0.02 * rnd();
+        const tt = k / fs, u = (tt % 0.025) / 0.025;
+        const ph = 2 * Math.PI * (-5700 * u * 0.025 + 0.5 * 11400 * u * u * 0.025);
+        i[k] = ci[k] + 0.07 * Math.cos(ph); q[k] = cq[k] + 0.07 * Math.sin(ph);
+    }
+    const p = await create(fs, { iq: true });
+    const lat = p.latencySamples, total = n + lat;
+    const oi = new Float32Array(total + 1024), oq = new Float32Array(total + 1024);
+    const bi = new Float32Array(1024), bq = new Float32Array(1024), bo = new Float32Array(1024), bp = new Float32Array(1024);
+    let lockedAt = null;
+    for (let pos = 0; pos < total; pos += 1024) {
+        bi.fill(0); bq.fill(0);
+        if (pos < n) { bi.set(i.subarray(pos, Math.min(pos + 1024, n))); bq.set(q.subarray(pos, Math.min(pos + 1024, n))); }
+        p.processIQ(bi, bq, bo, bp);
+        oi.set(bo, pos); oq.set(bp, pos);
+        if (lockedAt === null && p.status().radars.length) lockedAt = (pos + 1024) / fs;
+    }
+    assert.ok(lockedAt !== null && lockedAt <= 2, `locked at ${lockedAt}`);
+    let before = 0, after = 0;
+    for (let k = 4 * fs; k < 9 * fs; k++) {
+        before += (i[k] - ci[k]) ** 2 + (q[k] - cq[k]) ** 2;
+        after += (oi[k + lat] - ci[k]) ** 2 + (oq[k + lat] - cq[k]) ** 2;
+    }
+    assert.ok(db(before / after) > 15, `radar down ${db(before / after).toFixed(1)} dB`);
+});
+
+t('IQ at 12 kHz: with no radar the output is still the input, delayed, exactly', async () => {
+    const fs = 12000, n = 5 * fs;
+    const i = new Float32Array(n), q = new Float32Array(n);
+    for (let k = 0; k < n; k++) { i[k] = 0.1 * rnd(); q[k] = 0.1 * rnd(); }
+    const p = await create(fs, { iq: true });
+    const lat = p.latencySamples;
+    const pad = (a) => { const b = new Float32Array(n + lat); b.set(a); return b; };
+    const oi = new Float32Array(n + lat), oq = new Float32Array(n + lat);
+    p.processIQ(pad(i), pad(q), oi, oq);
+    assert.strictEqual(p.status().locks, 0);
+    for (let k = 0; k < n; k++) assert.strictEqual(oi[k + lat], i[k], `I ${k}`);
+});
+
 chain.then(() => console.log(`\n${pass} passed`));

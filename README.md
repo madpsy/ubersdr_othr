@@ -79,6 +79,8 @@ keying a 29B6 recording on and off, not with a real burst radar.
 - **Sweep rates of 15–100 a second.** Slower radars (ocean-current radars at 1–4 Hz, the Chinese
   wideband one at 10 Hz) are not tracked.
 - **Audio at 8–24 kHz, IQ at 8–384 kHz.** Anything else is passed through untouched.
+- **A narrow IQ stream can't say how wide a radar is.** At 24 kHz and below a radar fills the
+  stream, so it is tracked on the whole of it and no width or position is reported.
 - **Audio is mono.**
 - **In audio it can't tell radars apart by width.** In a 2.6 kHz passband only the sweep rate is
   visible, so a 50 Hz Cyprus and a 50 Hz Foghorn look the same. In IQ the width is reported.

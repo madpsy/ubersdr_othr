@@ -279,7 +279,8 @@ int main(int argc, char **argv) {
             lockedFor += now - seen[k].since;
             if (!quiet) {
                 fprintf(stderr, "radar  %8.2f s to %8.2f s  %7.3f sweeps/s", seen[k].since, now, seen[k].rateSum / (seen[k].n ? seen[k].n : 1));
-                if (iq) fprintf(stderr, "  %+8.1f kHz from centre, %.1f kHz wide", seen[k].centre / 1e3, seen[k].width / 1e3);
+                if (iq && seen[k].width > 0) fprintf(stderr, "  %+8.1f kHz from centre, %.1f kHz wide", seen[k].centre / 1e3, seen[k].width / 1e3);
+                else if (iq) fprintf(stderr, "  fills the stream");
                 fprintf(stderr, "\n");
             }
             seen[k].on = false;
