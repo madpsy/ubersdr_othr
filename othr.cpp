@@ -292,6 +292,8 @@ struct Core {
     f64 lastP;      /* the period of the last lock, for a burst radar coming back */
     int64_t lastPT;
     int bursty;     /* this lock is a radar coming back: ride out its gaps */
+    int64_t combUntil; /* after a reset: samples before this still get the old radar's comb */
+    int64_t resetZ;    /* where the last reset fell */
     int count, miss, fine;
     f64 trkPhase, score;
     int64_t lockT, unlockT, locks;
@@ -346,7 +348,9 @@ void set_period(Core *o, f64 p) {
     set_rotations(o);
 }
 
-inline void comb(const Core *o, const CRing &src, int64_t i, f32 &er, f32 &ei) {
+/* pastOnly: after a reset the sweeps ahead are another frequency's audio, so
+ * the estimate is made from those behind alone, and scaled up to match. */
+inline void comb(const Core *o, const CRing &src, int64_t i, bool pastOnly, f32 &er, f32 &ei) {
     f32 ar = 0, ai = 0;
     for (int k = 0; k < o->nPast; k++) {
         const Tap &t = o->past[k];
@@ -354,6 +358,12 @@ inline void comb(const Core *o, const CRing &src, int64_t i, f32 &er, f32 &ei) {
         tap_read(t, src.r(i + t.off), src.m(i + t.off), sr, si);
         ar += sr * t.cr - si * t.ci;
         ai += sr * t.ci + si * t.cr;
+    }
+    if (pastOnly) {
+        const f32 up = o->nPast ? (f32)(o->nPast + o->nFut) / o->nPast : 0;
+        er = ar * up;
+        ei = ai * up;
+        return;
     }
     for (int k = 0; k < o->nFut; k++) {
         const Tap &t = o->fut[k];
@@ -493,6 +503,9 @@ void start_job(Core *o) {
         if (kind == 1) return; /* acquire only on a full window */
         w = (int)o->zN;
     }
+    /* ...and one that is all from after the last reset: what came before is
+     * another frequency's audio. */
+    if (kind == 1 && o->zN - o->resetZ < w) return;
     o->jobKind = kind;
     o->jobSlice = 0;
     o->jobN = kind == 2 ? o->holdN : o->acqN;
@@ -731,11 +744,11 @@ void advance(Core *o) {
         Stage &s = o->st[p];
         const CRing &src = p == 0 ? o->z : o->st[0].out;
         const int64_t srcN = p == 0 ? o->zN : o->st[0].outN;
-        const bool on = p == 0 ? o->locked != 0 : active;
+        const bool on = p == 0 ? (o->locked != 0 || s.estN < o->combUntil) : active;
         while (s.estN + o->combAhead < srcN) {
             f32 er = 0, ei = 0;
             if (on && s.estN > 0) {
-                comb(o, src, s.estN, er, ei);
+                comb(o, src, s.estN, !o->locked, er, ei);
                 if (er != 0 || ei != 0) s.estNZ = s.estN;
             }
             s.est.put(s.estN, er, ei);
@@ -875,15 +888,30 @@ void core_run(Core *o, int c) {
     }
 }
 
+/* A retune. The tracker starts again, but two things are kept.
+ *
+ * The audio already in the delay line is the old frequency's, radar and all,
+ * and it has yet to come out: it goes on being combed with the radar it was
+ * locked to, or the listener hears half a second of bare radar on arriving
+ * somewhere quiet.
+ *
+ * And the rate is remembered, as for a burst radar: a retune within a radar's
+ * 10-20 kHz lands on the same radar, and it need not prove itself three times
+ * over to be taken back. */
 void core_reset(Core *o) {
-    if (o->locked) o->unlockT = o->zN;
+    if (o->locked) {
+        o->unlockT = o->zN;
+        o->combUntil = o->zN;
+        o->lastP = o->period;
+        o->lastPT = o->zN;
+    }
+    o->resetZ = o->zN;
     o->locked = 0;
     o->cand = 0;
     o->count = 0;
     o->miss = 0;
     o->jobKind = 0;
     o->score = 0;
-    o->lastP = 0;
 }
 
 /* Still putting out an estimate (locked, or the tail of one just released)? */

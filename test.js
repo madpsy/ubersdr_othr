@@ -171,6 +171,31 @@ t('a radar that stops is let go, and the audio is the input again', async () => 
     for (let i = 16 * RATE; i < n; i++) assert.strictEqual(out[i], x[i], `sample ${i}`);
 });
 
+t('a retune off a radar: the radar still in the delay line is taken out, not played', async () => {
+    const n = 10 * RATE, at = 6 * RATE;
+    const v = voice(n, 0.05);
+    // the radar stops where the retune falls: before it one frequency, after it another
+    const x = add(v, radar(n, 40, Math.sqrt(2 * 10 * power(v, 0, n)), 0, at));
+    let did = false;
+    const { out, p } = await run(x, {}, (pr, pos) => { if (!did && pos >= at) { did = true; pr.reset(); } });
+    // the last half second before the retune was still inside the stage when it came
+    const from = at - Math.floor(0.5 * RATE), to = at - Math.floor(0.05 * RATE);
+    assert.ok(snr(x, v, from, to) < -9);
+    assert.ok(snr(out, v, from, to) > 8, `tail ${snr(out, v, from, to).toFixed(1)} dB`);
+    assert.strictEqual(p.status().locked, false);
+    for (let i = at + 4 * RATE; i < n; i++) assert.strictEqual(out[i], x[i], `sample ${i}`);
+});
+
+t('a retune within a radar: it is taken back in under a second', async () => {
+    const n = 10 * RATE, at = 5 * RATE;
+    const v = voice(n, 0.05);
+    const x = add(v, radar(n, 40, Math.sqrt(2 * 10 * power(v, 0, n))));
+    let did = false;
+    const { log } = await run(x, {}, (pr, pos) => { if (!did && pos >= at) { did = true; pr.reset(); } });
+    const back = log.find((l) => l.t > at / RATE + 0.1 && l.locked);
+    assert.ok(back && back.t - at / RATE < 1.0, `back after ${back && (back.t - at / RATE).toFixed(2)} s`);
+});
+
 t('a reset lets go at once', async () => {
     const n = 8 * RATE;
     const x = add(voice(n, 0.05), radar(n, 40, 0.2));
