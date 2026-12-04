@@ -83,7 +83,8 @@ build_wasm() {
     "$cxx" --target=wasm32 -x c++ -c /dev/null -o /dev/null 2>/dev/null || return 1
 
     local srcs=(othr.cpp shim.cpp)
-    local exports=(othr_abi othr_create othr_create_ex othr_in othr_out othr_process othr_reset othr_set othr_get)
+    local exports=(othr_abi othr_create othr_create_ex othr_create_iq othr_create_iq_ex othr_in othr_in_q
+                   othr_out othr_out_q othr_process othr_reset othr_set othr_get othr_radar)
 
     # -ffp-contract=off: the two builds, and the native one, must round alike
     # (they agree bit for bit; test.js checks). The -fno-builtin-mem* flags stop

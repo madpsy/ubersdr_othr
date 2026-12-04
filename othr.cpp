@@ -242,32 +242,29 @@ struct Stage {
 /* ---------------------------------------------------------------- tracker */
 
 const int NBANDS = 5; /* the whole passband, then four slices of it */
-const f64 BAND_EDGES[5] = {200, 850, 1500, 2150, 2800};
+const f64 AUDIO_EDGES[5] = {200, 850, 1500, 2150, 2800};
 const f64 RATE_MIN = 15, RATE_MAX = 100;
 const f64 ACQ_PEAK = 0.5, ACQ_BASE = 0.2, OFF_RATIO = 0.5, HOLD_SCORE = 0.15;
 const int CONFIRM = 3, RELEASE_STEPS = 12, BURST_RELEASE_STEPS = 32;
 const f32 WEIGHT_MAX = 1;
 
-} // namespace
+/* ------------------------------------------------------------------- core */
 
-struct Othr {
+/* Everything from z onward: the tracker, the comb and the weights, on one
+ * complex stream. Audio feeds it an analytic signal; IQ feeds it one radar's
+ * slice of the band, shifted to zero. Samples go in with core_push and the
+ * radar estimate comes out of the last stage's ring at the same index,
+ * `latency` samples behind. */
+struct Core {
     f64 fs;
-    int supported;
     int passes, kPast, weightAhead;
     int lookahead;  /* samples of future the comb may use */
     int combAhead;  /* that plus the interpolator's reach */
-    int latency;
+    int latency;    /* samples from a z going in to its estimate being final */
+    f64 edges[5];   /* the passband, and where it is cut in four, Hz */
 
-    int64_t t;      /* samples consumed */
-    f32 *in, *out;
-
-    /* dry path and Hilbert */
-    f32 *x;         /* mirrored ring */
-    uint32_t xsize, xmask;
-    int hd;         /* Hilbert delay */
-    f32 *hil;       /* 2*hd + 1 */
     CRing z;
-    int64_t zN;
+    int64_t zN;     /* samples pushed; also the core's clock */
 
     /* frames */
     int n, hop, nb, ls, eframes;
@@ -307,17 +304,11 @@ struct Othr {
     f32 *scratch;
     int jobKind, jobSlice, jobN, jobL, jobBin[5];
     f64 jobR0[NBANDS];
-
-    /* levels */
-    f64 pin, pout, gain;
-    int makeup;
 };
-
-namespace {
 
 /* ------------------------------------------------------------- comb setup */
 
-void set_rotations(Othr *o) {
+void set_rotations(Core *o) {
     const int nt = o->nPast + o->nFut;
     if (!nt) return;
     for (int k = 1; k <= o->nPast; k++) {
@@ -334,7 +325,7 @@ void set_rotations(Othr *o) {
     }
 }
 
-void set_period(Othr *o, f64 p) {
+void set_period(Core *o, f64 p) {
     o->period = p;
     o->nPast = o->kPast;
     int nf = (int)(o->lookahead / p);
@@ -355,7 +346,7 @@ void set_period(Othr *o, f64 p) {
     set_rotations(o);
 }
 
-inline void comb(const Othr *o, const CRing &src, int64_t i, f32 &er, f32 &ei) {
+inline void comb(const Core *o, const CRing &src, int64_t i, f32 &er, f32 &ei) {
     f32 ar = 0, ai = 0;
     for (int k = 0; k < o->nPast; k++) {
         const Tap &t = o->past[k];
@@ -432,7 +423,7 @@ f32 select_kth(f32 *v, int n, int k) {
 
 /* How much autocorrelation there is away from the repeats. A radar has none;
  * voiced speech whose pitch divides the period, and data modes, have plenty. */
-f64 off_level(Othr *o, const f32 *mag, int len, f64 L) {
+f64 off_level(Core *o, const f32 *mag, int len, f64 L) {
     const int g = (int)(0.003 * o->fs);
     int hi = (int)(2.5 * L);
     if (hi > len) hi = len;
@@ -446,7 +437,7 @@ f64 off_level(Othr *o, const f32 *mag, int len, f64 L) {
     return select_kth(o->scratch, n, (int)(0.99 * (n - 1)));
 }
 
-bool acquire_band(Othr *o, const f32 *mag, int len, f64 &lag, f64 &pk) {
+bool acquire_band(Core *o, const f32 *mag, int len, f64 &lag, f64 &pk) {
     const int a = (int)(o->fs / RATE_MAX), b = (int)(o->fs / RATE_MIN);
     if (b >= len) return false;
     f32 mx = 0;
@@ -470,7 +461,7 @@ bool acquire_band(Othr *o, const f32 *mag, int len, f64 &lag, f64 &pk) {
 /* The period that makes the first sweeps line up best, to a fraction of a
  * sample: the tracker's own figure is good to a part in a thousand, and at
  * 2.5 kHz of audio eight sweeps of that is most of a cycle. */
-f64 refine(Othr *o, f64 p0) {
+f64 refine(Core *o, f64 p0) {
     int kmax = 8;
     while (kmax > 1 && kmax * p0 * 1.003 + TAPS >= o->jobL) kmax--;
     const int steps = 41;
@@ -495,7 +486,7 @@ f64 refine(Othr *o, f64 p0) {
     return p0 * (1 + (-0.002 + 0.004 * (best + off) / (steps - 1)));
 }
 
-void start_job(Othr *o) {
+void start_job(Core *o) {
     const int kind = o->locked ? 2 : 1;
     int w = kind == 2 ? o->holdW : o->acqW;
     if (o->zN < w) {
@@ -514,18 +505,23 @@ void start_job(Othr *o) {
     mi /= w;
     for (int i = 0; i < w; i++) { o->jr[i] = zr[i] - (f32)mr; o->ji[i] = zi[i] - (f32)mi; }
     for (int i = w; i < o->jobN; i++) o->jr[i] = o->ji[i] = 0;
-    for (int b = 0; b < 5; b++) o->jobBin[b] = (int)(BAND_EDGES[b] * o->jobN / o->fs + 0.5);
+    /* Signed: a slice of IQ is centred on zero, so half of it is negative
+     * frequencies, which sit at the top of the transform. */
+    for (int b = 0; b < 5; b++) o->jobBin[b] = (int)xfloor(o->edges[b] * o->jobN / o->fs + 0.5);
 }
 
-void job_decide(Othr *o);
+void job_decide(Core *o);
 
-void run_job_slice(Othr *o) {
+void run_job_slice(Core *o) {
     if (!o->jobKind) return;
     const FFT &f = o->jobKind == 2 ? o->fftH : o->fftA;
     const int N = o->jobN, L = o->jobL;
     if (o->jobSlice == 0) {
         f.forward(o->jr, o->ji);
-        for (int k = o->jobBin[0]; k < o->jobBin[4]; k++) o->p2[k] = o->jr[k] * o->jr[k] + o->ji[k] * o->ji[k];
+        for (int k = o->jobBin[0]; k < o->jobBin[4]; k++) {
+            const int i = k & (N - 1);
+            o->p2[i] = o->jr[i] * o->jr[i] + o->ji[i] * o->ji[i];
+        }
         for (int l = 0; l < L; l++) o->fullR[l] = o->fullI[l] = 0;
         o->jobR0[0] = 0;
         o->jobSlice = 1;
@@ -534,7 +530,7 @@ void run_job_slice(Othr *o) {
     if (o->jobSlice <= 4) {
         const int b = o->jobSlice; /* 1..4: the four slices of the passband */
         for (int i = 0; i < N; i++) o->jr[i] = o->ji[i] = 0;
-        for (int k = o->jobBin[b - 1]; k < o->jobBin[b]; k++) o->jr[k] = o->p2[k];
+        for (int k = o->jobBin[b - 1]; k < o->jobBin[b]; k++) o->jr[k & (N - 1)] = o->p2[k & (N - 1)];
         f.inverse(o->jr, o->ji);
         const f64 r0 = o->jr[0];
         o->jobR0[b] = r0;
@@ -558,7 +554,7 @@ void run_job_slice(Othr *o) {
     o->jobKind = 0;
 }
 
-void use_period(Othr *o, f64 fresh) {
+void use_period(Core *o, f64 fresh) {
     /* The radar's clock and ours do not drift on the scale of a dwell, so the
      * fine period is averaged for as long as the lock lasts. */
     o->fine++;
@@ -571,7 +567,7 @@ void use_period(Othr *o, f64 fresh) {
     set_period(o, p);
 }
 
-void job_decide(Othr *o) {
+void job_decide(Core *o) {
     const int L = o->jobL;
     if (o->jobKind == 1) {
         f64 bestLag = 0, bestPk = 0;
@@ -588,7 +584,7 @@ void job_decide(Othr *o) {
         /* A radar that was here a moment ago at this very rate (the Chinese ones
          * come in bursts of a few seconds) need not prove itself three times. */
         const bool back = o->lastP > 0 && xabs(bestLag - o->lastP) / o->lastP < 0.01
-                          && o->t - o->lastPT < (int64_t)(300 * o->fs);
+                          && o->zN - o->lastPT < (int64_t)(300 * o->fs);
         if (o->count >= (back ? 1 : CONFIRM)) {
             o->locked = 1;
             o->bursty = back;
@@ -597,7 +593,7 @@ void job_decide(Othr *o) {
             o->fine = 0;
             o->fbr = o->fbi = 0;
             o->fbCount = 0;
-            o->lockT = o->t;
+            o->lockT = o->zN;
             o->locks++;
             use_period(o, refine(o, o->trk));
         }
@@ -628,9 +624,9 @@ void job_decide(Othr *o) {
         o->locked = 0;
         o->cand = 0;
         o->count = 0;
-        o->unlockT = o->t;
+        o->unlockT = o->zN;
         o->lastP = o->period;
-        o->lastPT = o->t;
+        o->lastPT = o->zN;
     }
 }
 
@@ -638,7 +634,7 @@ void job_decide(Othr *o) {
 
 /* Analyse frame j of the stage's estimate against z, then put out the frame
  * weightAhead behind it. */
-void stage_frame(Othr *o, Stage &s, bool first, bool active) {
+void stage_frame(Core *o, Stage &s, bool first, bool active) {
     const int n = o->n, H = o->hop, nb = o->nb;
     const int64_t j = s.frame;
     const int64_t start = (j - 1) * H;
@@ -728,9 +724,9 @@ void stage_frame(Othr *o, Stage &s, bool first, bool active) {
     s.frame++;
 }
 
-void advance(Othr *o) {
+void advance(Core *o) {
     const int H = o->hop;
-    const bool active = o->locked || (o->unlockT >= 0 && o->t - o->unlockT < (int64_t)(o->ls + ZFRAMES) * H);
+    const bool active = o->locked || (o->unlockT >= 0 && o->zN - o->unlockT < (int64_t)(o->ls + ZFRAMES) * H);
     for (int p = 0; p < o->passes; p++) {
         Stage &s = o->st[p];
         const CRing &src = p == 0 ? o->z : o->st[0].out;
@@ -769,7 +765,7 @@ void advance(Othr *o) {
     }
 }
 
-bool stage_init(Othr *o, Stage &s, int ring) {
+bool stage_init(Core *o, Stage &s, int ring) {
     if (!s.est.init(ring) || !s.out.init(ring)) return false;
     s.estN = 0;
     s.estNZ = -1;
@@ -790,26 +786,11 @@ bool stage_init(Othr *o, Stage &s, int ring) {
     return true;
 }
 
-} // namespace
 
-/* -------------------------------------------------------------------- API */
-
-extern "C" {
-
-int othr_abi(void) { return OTHR_ABI_VERSION; }
-
-Othr *othr_create_ex(float fsf, float lookahead_s, int weight_ahead, int past, int passes) {
-    Othr *o = alloc<Othr>(1);
-    if (!o) return 0;
-    const f64 fs = fsf;
+bool core_init(Core *o, f64 fs, f32 lookahead_s, int weight_ahead, int past, int passes, const f64 *edges, bool allBins) {
     o->fs = fs;
-    o->in = alloc<f32>(OTHR_MAX_BLOCK);
-    o->out = alloc<f32>(OTHR_MAX_BLOCK);
-    if (!o->in || !o->out) return 0;
-    o->supported = fs >= 8000 && fs <= 24000;
-    o->gain = 1;
     o->unlockT = -1;
-    if (!o->supported) return o;
+    for (int b = 0; b < 5; b++) o->edges[b] = edges[b];
 
     if (past < 1) past = 1;
     if (past > MAX_SWEEPS) past = MAX_SWEEPS;
@@ -825,9 +806,537 @@ Othr *othr_create_ex(float fsf, float lookahead_s, int weight_ahead, int past, i
 
     o->n = pow2_at_least(0.03 * fs); /* 43 ms at 12 kHz */
     o->hop = o->n / 2;
-    o->nb = o->n / 2 + 1;
+    /* An analytic signal has nothing below zero, so half the bins will do. */
+    o->nb = allBins ? o->n : o->n / 2 + 1;
     o->ls = (int)(1.0 * fs / o->hop + 0.5);
     o->eframes = weight_ahead + 2;
+    o->latency = o->passes * (o->combAhead + (2 + weight_ahead) * o->hop) + 1;
+
+    if (!o->z.init(pow2_at_least(2.2 * fs))) return false;
+    const int small = pow2_at_least(0.9 * fs);
+
+    o->win = alloc<f32>(o->n);
+    o->fr = alloc<f32>(o->n);
+    o->fi = alloc<f32>(o->n);
+    o->Zr = alloc<f32>((size_t)ZFRAMES * o->n);
+    o->Zi = alloc<f32>((size_t)ZFRAMES * o->n);
+    o->zid = alloc<int64_t>(ZFRAMES);
+    if (!o->win || !o->fr || !o->fi || !o->Zr || !o->Zi || !o->zid || !o->fft.init(o->n)) return false;
+    for (int i = 0; i < ZFRAMES; i++) o->zid[i] = -1;
+    for (int i = 0; i < o->n; i++) {
+        f64 s, c;
+        sincos(2 * PI * i / o->n, s, c);
+        o->win[i] = (f32)xsqrt(0.5 * (1 - c)); /* root of a periodic Hann: overlap-adds to one */
+    }
+    for (int p = 0; p < 2; p++) {
+        if (!stage_init(o, o->st[p], small)) return false;
+    }
+
+    /* tracker */
+    o->step = (int)(0.25 * fs);
+    o->acqW = (int)(0.5 * fs);
+    o->holdW = (int)(2.0 * fs);
+    o->lneed = (int)(8.05 * fs / RATE_MIN) + 32;
+    o->acqN = pow2_at_least(o->acqW + 2.5 * fs / RATE_MIN + 16);
+    o->holdN = pow2_at_least(o->holdW + o->lneed);
+    o->jr = alloc<f32>(o->holdN);
+    o->ji = alloc<f32>(o->holdN);
+    o->p2 = alloc<f32>(o->holdN);
+    o->fullR = alloc<f32>(o->lneed);
+    o->fullI = alloc<f32>(o->lneed);
+    o->scratch = alloc<f32>(o->lneed);
+    if (!o->jr || !o->ji || !o->p2 || !o->fullR || !o->fullI || !o->scratch) return false;
+    for (int b = 0; b < NBANDS; b++) {
+        o->mag[b] = alloc<f32>(o->lneed);
+        if (!o->mag[b]) return false;
+    }
+    return o->fftA.init(o->acqN) && o->fftH.init(o->holdN);
+}
+
+inline void core_push(Core *o, f32 re, f32 im) {
+    o->z.put(o->zN, re, im);
+    o->zN++;
+}
+
+/* After pushing c samples (at most a hop): move the stages on, and give the
+ * tracker its turn. */
+void core_run(Core *o, int c) {
+    advance(o);
+    o->sinceStep += c;
+    if (o->sinceStep >= o->step && !o->jobKind) {
+        o->sinceStep = 0;
+        start_job(o);
+        /* Looking for a radar is five small transforms: do them now, and the
+         * answer is a fifth of a second sooner. Holding one is five large
+         * ones, a slice at a time. */
+        while (o->jobKind == 1) run_job_slice(o);
+    } else {
+        run_job_slice(o);
+    }
+}
+
+void core_reset(Core *o) {
+    if (o->locked) o->unlockT = o->zN;
+    o->locked = 0;
+    o->cand = 0;
+    o->count = 0;
+    o->miss = 0;
+    o->jobKind = 0;
+    o->score = 0;
+    o->lastP = 0;
+}
+
+/* Still putting out an estimate (locked, or the tail of one just released)? */
+inline bool core_busy(const Core *o) {
+    return o->locked || (o->unlockT >= 0 && o->zN - o->unlockT < (int64_t)(o->ls + ZFRAMES + 8) * o->hop + o->latency);
+}
+
+inline void core_estimate(const Core *o, int64_t i, f32 &re, f32 &im) {
+    const Stage &last = o->st[o->passes - 1];
+    if (i >= 0 && i < last.outN) { re = *last.out.r(i); im = *last.out.m(i); }
+    else { re = 0; im = 0; }
+}
+
+/* ------------------------------------------------------------ IQ front end */
+
+/*
+ * In IQ the radar is seen whole: 10-20 kHz of it, where an SSB passband sees
+ * two or three. That is a steadier lock and a better template, and it is
+ * ahead of any AGC. It also means there can be several radars in the band at
+ * once, each with its own rate, so the band is cut up first:
+ *
+ *   x ──frames──► FFT ──┬─ bins of radar A ─► core A ─┐
+ *                       ├─ bins of radar B ─► core B ─┼─► FFT⁻¹ ──(−)──► y
+ *                       │                             │            ▲
+ *                       └─ power spectrum ─► detector │   x, delayed
+ *
+ * The frames overlap by half under the root of a Hann window at both ends, so
+ * taking a block of bins out, inverse-transforming it at its own size, and
+ * overlap-adding gives that slice of the band as a stream at a lower rate,
+ * centred on zero: the core's input. Its estimate goes back the same way, into
+ * the same bins, and the sum of every radar's is subtracted from x. As in
+ * audio, x itself goes through nothing but a delay.
+ *
+ * The detector is a threshold on the smoothed power spectrum: anything 6 dB
+ * over the quiet part of the band and more than 7 kHz wide gets a core.
+ * Whether it is a radar is the core's tracker's business, not the detector's:
+ * a broadcast station gets a core too, which listens, finds nothing that
+ * repeats, and costs next to nothing.
+ */
+
+const int NCH = 3;
+const f64 REGION_MIN_HZ = 7000; /* the narrowest radars are 10 kHz; data modes stop at about 6 */
+
+struct Channel {
+    Core *core;         /* made the first time the slot is used */
+    int active;
+    int kc;             /* centre bin of the slice, even (see iq_analyse) */
+    int d0, d1;         /* the bins it takes, from kc: the region and a margin, no more */
+    f64 lo, hi, bw;     /* the region it was made for, Hz from the centre */
+    int64_t off;        /* the band's decimated index minus the core's */
+    int gone;           /* detector passes since the region was last seen */
+    int64_t born;       /* frame it was (re)assigned */
+    f32 *or_, *oi;      /* second half of the last slice frame, waiting for the next */
+};
+
+struct Iq {
+    int N, Nh, M, Mh;
+    f64 D;              /* N / M */
+    f64 fsc;            /* the cores' rate */
+    FFT fN, fM;
+    f32 *winN, *winM;
+    CRing x;
+    int64_t t;
+    int64_t aFrame, sFrame;
+    f32 *Xr, *Xi, *mr, *mi;
+    f32 *psd, *sm, *scratch;
+    int psdFrames, detEvery, sinceDet;
+    Channel ch[NCH];
+    CRing est;
+    int64_t estN;
+    int delay;          /* samples before a frame of estimate can be made */
+    int passes;
+    f32 lookahead;
+    int weightAhead, past;
+};
+
+} // namespace
+
+struct Othr {
+    f64 fs;
+    int iq, supported, latency;
+    f32 *in, *inq, *out, *outq;
+    int64_t t;
+
+    /* audio: the dry path, the Hilbert transformer and one core */
+    Core *core;
+    f32 *x;             /* mirrored ring */
+    uint32_t xsize, xmask;
+    int hd;             /* Hilbert delay */
+    f32 *hil;           /* 2*hd + 1 */
+
+    Iq *q;
+
+    /* levels */
+    f64 pin, pout, gain;
+    int makeup;
+};
+
+namespace {
+
+bool iq_init(Othr *o, f32 lookahead_s, int weight_ahead, int past, int passes) {
+    Iq *q = alloc<Iq>(1);
+    if (!q) return false;
+    o->q = q;
+    const f64 fs = o->fs;
+    q->N = pow2_at_least(0.03 * fs);
+    q->Nh = q->N / 2;
+    /* The cores run at 24-48 kHz: room for a 30 kHz radar, and for the comb's
+     * interpolator, which wants the signal clear of the band's edges. A 12 kHz
+     * stream is therefore interpolated, not decimated. */
+    q->M = q->N;
+    while (fs * q->M / q->N > 48000) q->M /= 2;
+    while (fs * q->M / q->N < 24000) q->M *= 2;
+    q->Mh = q->M / 2;
+    q->D = (f64)q->N / q->M;
+    q->fsc = fs / q->D;
+    q->passes = passes;
+    q->lookahead = lookahead_s;
+    q->weightAhead = weight_ahead;
+    q->past = past;
+    if (!q->fN.init(q->N) || !q->fM.init(q->M)) return false;
+    q->winN = alloc<f32>(q->N);
+    q->winM = alloc<f32>(q->M);
+    const int big = q->N > q->M ? q->N : q->M;
+    q->Xr = alloc<f32>(q->N);
+    q->Xi = alloc<f32>(q->N);
+    q->mr = alloc<f32>(big);
+    q->mi = alloc<f32>(big);
+    q->psd = alloc<f32>(q->N);
+    q->sm = alloc<f32>(q->N);
+    q->scratch = alloc<f32>(q->N);
+    if (!q->winN || !q->winM || !q->Xr || !q->Xi || !q->mr || !q->mi || !q->psd || !q->sm || !q->scratch) return false;
+    for (int i = 0; i < q->N; i++) {
+        f64 s, c;
+        sincos(2 * PI * i / q->N, s, c);
+        q->winN[i] = (f32)xsqrt(0.5 * (1 - c));
+    }
+    for (int i = 0; i < q->M; i++) {
+        f64 s, c;
+        sincos(2 * PI * i / q->M, s, c);
+        q->winM[i] = (f32)xsqrt(0.5 * (1 - c));
+    }
+    for (int c = 0; c < NCH; c++) {
+        q->ch[c].or_ = alloc<f32>(q->Mh);
+        q->ch[c].oi = alloc<f32>(q->Mh);
+        if (!q->ch[c].or_ || !q->ch[c].oi) return false;
+    }
+    q->detEvery = (int)(0.5 * fs / q->Nh + 0.5);
+    if (q->detEvery < 1) q->detEvery = 1;
+
+    /* What a core's latency will be, without making one: core_init's sum. */
+    const int cn = pow2_at_least(0.03 * q->fsc);
+    const int cAhead = (int)(lookahead_s * q->fsc) + TAPS / 2 + 1;
+    const int coreLat = (passes == 1 ? 1 : 2) * (cAhead + (2 + weight_ahead) * (cn / 2)) + 1;
+    q->delay = 2 * q->Nh + (int)(q->D * (coreLat + 2)) + 1;
+    o->latency = q->delay + 2 * q->Nh + 1;
+    return q->x.init(pow2_at_least(o->latency + 2 * q->N + OTHR_MAX_BLOCK))
+        && q->est.init(pow2_at_least(4 * q->N + OTHR_MAX_BLOCK));
+}
+
+/* Give a region a channel. */
+void iq_assign(Othr *o, Channel &c, f64 lo, f64 hi, f64 bw) {
+    Iq *q = o->q;
+    const f64 wmax = 0.6 * q->fsc;
+    f64 mid = 0.5 * (lo + hi), w = hi - lo;
+    if (w > wmax) w = wmax; /* wider than a core can take: its middle */
+    c.lo = mid - w / 2;
+    c.hi = mid + w / 2;
+    c.bw = bw < w ? bw : w;
+    int kc = (int)xfloor(mid * q->N / o->fs + 0.5);
+    kc &= ~1;
+    c.kc = kc;
+    /* Only its own region goes to the core and comes back: another radar a
+     * few kHz away is somebody else's, and to this core's comb it is noise
+     * that half lines up (40 Hz and 50 Hz sweeps agree every tenth of a
+     * second). */
+    const int room = (q->M < q->N ? q->M : q->N) / 2;
+    c.d0 = (int)xfloor((c.lo - 1500) * q->N / o->fs) - kc;
+    c.d1 = (int)xfloor((c.hi + 1500) * q->N / o->fs) + 1 - kc;
+    if (c.d0 < -room) c.d0 = -room;
+    if (c.d1 > room) c.d1 = room;
+    const f64 fc = kc * o->fs / q->N;
+    const f64 a = c.lo - fc - 750, b = c.hi - fc + 750;
+    const f64 edges[5] = {a, a + (b - a) / 4, a + (b - a) / 2, a + 3 * (b - a) / 4, b};
+    if (!c.core) {
+        c.core = alloc<Core>(1);
+        if (!c.core || !core_init(c.core, q->fsc, q->lookahead, q->weightAhead, q->past, q->passes, edges, true)) {
+            c.core = 0;
+            return;
+        }
+    } else {
+        core_reset(c.core);
+        for (int i = 0; i < 5; i++) c.core->edges[i] = edges[i];
+    }
+    for (int i = 0; i < q->Mh; i++) c.or_[i] = c.oi[i] = 0;
+    /* The slice frame about to be made is band frame aFrame, whose first
+     * finished sample is band index (aFrame - 1) * Mh. */
+    c.off = (q->aFrame - 1) * q->Mh - c.core->zN;
+    c.active = 1;
+    c.gone = 0;
+    c.born = q->aFrame;
+}
+
+void iq_detect(Othr *o) {
+    Iq *q = o->q;
+    const int N = q->N;
+    const f64 df = o->fs / N;
+    /* In order of frequency, smoothed over about 1 kHz. */
+    int k = (int)(1000 / df);
+    if (k < 1) k = 1;
+    const int half = k / 2;
+    f64 run = 0;
+    for (int s = 0; s < N; s++) q->scratch[s] = q->psd[(s + N / 2) & (N - 1)];
+    for (int s = -half; s < N; s++) {
+        if (s + half < N) run += q->scratch[s + half];
+        if (s - half - 1 >= 0) run -= q->scratch[s - half - 1];
+        if (s >= 0) q->sm[s] = (f32)(run / (2 * half + 1));
+    }
+    /* The stream's own filter rolls off at the edges: look inside it. */
+    const int e0 = (int)(N * 0.075), e1 = N - e0;
+    int n = 0;
+    for (int s = e0; s < e1; s++) q->scratch[n++] = q->sm[s];
+    const f32 floor = select_kth(q->scratch, n, n / 5);
+    const f32 thr = 4 * floor;
+    const int gap = (int)(1500 / df);
+
+    for (int c = 0; c < NCH; c++) if (q->ch[c].active) q->ch[c].gone++;
+
+    int s = e0;
+    while (s < e1) {
+        if (q->sm[s] <= thr) { s++; continue; }
+        int a = s, b = s;
+        for (;;) {
+            while (b < e1 && q->sm[b] > thr) b++;
+            int g = b;
+            while (g < e1 && g - b < gap && q->sm[g] <= thr) g++;
+            if (g < e1 && g - b < gap && q->sm[g] > thr) { b = g; continue; }
+            break;
+        }
+        s = b;
+        const f64 lo = (a - N / 2) * df, hi = (b - N / 2) * df;
+        if (hi - lo < REGION_MIN_HZ) continue;
+        /* its width 6 dB down from its own plateau: what names the radar */
+        n = 0;
+        for (int i = a; i < b; i++) q->scratch[n++] = q->sm[i];
+        const f32 plateau = select_kth(q->scratch, n, n / 2);
+        int w0 = a, w1 = b - 1;
+        while (w0 < b && q->sm[w0] < plateau / 4) w0++;
+        while (w1 > w0 && q->sm[w1] < plateau / 4) w1--;
+        const f64 bw = (w1 - w0 + 1) * df;
+
+        /* Somebody's already? */
+        int mine = -1;
+        for (int c = 0; c < NCH; c++) {
+            Channel &ch = q->ch[c];
+            if (!ch.active) continue;
+            const f64 ov = (hi < ch.hi ? hi : ch.hi) - (lo > ch.lo ? lo : ch.lo);
+            const f64 smaller = hi - lo < ch.hi - ch.lo ? hi - lo : ch.hi - ch.lo;
+            if (ov > 0.5 * smaller) { mine = c; break; }
+        }
+        if (mine >= 0) {
+            q->ch[mine].gone = 0;
+            q->ch[mine].bw = bw < q->ch[mine].hi - q->ch[mine].lo ? bw : q->ch[mine].hi - q->ch[mine].lo;
+            continue;
+        }
+        /* A free slot, or failing that one that has listened for five seconds
+         * and found nothing. Never one still putting out an estimate. */
+        int slot = -1;
+        for (int c = 0; c < NCH && slot < 0; c++) if (!q->ch[c].active) slot = c;
+        for (int c = 0; c < NCH && slot < 0; c++) {
+            Channel &ch = q->ch[c];
+            if (!core_busy(ch.core) && (q->aFrame - ch.born) * q->Nh > 5 * o->fs) slot = c;
+        }
+        if (slot >= 0) iq_assign(o, q->ch[slot], lo, hi, bw);
+    }
+    /* A region that has been gone ten seconds gives its channel up. */
+    for (int c = 0; c < NCH; c++) {
+        Channel &ch = q->ch[c];
+        if (ch.active && ch.gone > 20 && !core_busy(ch.core)) ch.active = 0;
+    }
+}
+
+/* Band frame j: transform it, feed each channel its slice, and keep the
+ * spectrum's running power for the detector. */
+void iq_analyse(Othr *o) {
+    Iq *q = o->q;
+    const int N = q->N, M = q->M, Mh = q->Mh;
+    const int64_t start = (q->aFrame - 1) * q->Nh;
+    const f32 *xr = q->x.r(start), *xi = q->x.m(start);
+    for (int i = 0; i < N; i++) { q->Xr[i] = xr[i] * q->winN[i]; q->Xi[i] = xi[i] * q->winN[i]; }
+    q->fN.forward(q->Xr, q->Xi);
+
+    const f32 a = q->psdFrames < 2 * q->detEvery ? 1.0f / (q->psdFrames + 1) : 1.0f / (2 * q->detEvery);
+    for (int i = 0; i < N; i++) {
+        const f32 p = q->Xr[i] * q->Xr[i] + q->Xi[i] * q->Xi[i];
+        q->psd[i] += (p - q->psd[i]) * a;
+    }
+    q->psdFrames++;
+
+    /* The slice is M bins about kc, moved to zero. Moving it is a turn of
+     * e^(-j 2 pi kc n / N) counted from the start of each frame, and frames
+     * start N/2 apart: with kc even every frame starts on the same phase. */
+    const f32 sc = 1.0f / N;
+    for (int c = 0; c < NCH; c++) {
+        Channel &ch = q->ch[c];
+        if (!ch.active) continue;
+        for (int i = 0; i < M; i++) q->mr[i] = q->mi[i] = 0;
+        for (int d = ch.d0; d < ch.d1; d++) {
+            const int src = (ch.kc + d) & (N - 1), dst = d & (M - 1);
+            q->mr[dst] = q->Xr[src];
+            q->mi[dst] = q->Xi[src];
+        }
+        q->fM.inverse(q->mr, q->mi);
+        for (int i = 0; i < Mh; i++) {
+            core_push(ch.core, ch.or_[i] + q->mr[i] * q->winM[i] * sc, ch.oi[i] + q->mi[i] * q->winM[i] * sc);
+        }
+        for (int i = 0; i < Mh; i++) {
+            ch.or_[i] = q->mr[Mh + i] * q->winM[Mh + i] * sc;
+            ch.oi[i] = q->mi[Mh + i] * q->winM[Mh + i] * sc;
+        }
+        /* The core takes its samples a hop at a time. */
+        const int hop = ch.core->hop;
+        for (int done = 0; done < Mh; done += hop) core_run(ch.core, Mh - done < hop ? Mh - done : hop);
+    }
+    q->aFrame++;
+    if (++q->sinceDet >= q->detEvery) {
+        q->sinceDet = 0;
+        iq_detect(o);
+    }
+}
+
+/* Band frame j of the estimate: every channel's slice back into its bins. */
+void iq_synthesise(Othr *o) {
+    Iq *q = o->q;
+    const int N = q->N, M = q->M, Nh = q->Nh;
+    const int64_t j = q->sFrame;
+    bool any = false;
+    for (int c = 0; c < NCH; c++) {
+        Channel &ch = q->ch[c];
+        if (!ch.core || !core_busy(ch.core)) continue;
+        const int64_t first = (j - 1) * q->Mh - ch.off;
+        bool nz = false;
+        for (int i = 0; i < M; i++) {
+            f32 re, im;
+            core_estimate(ch.core, first + i, re, im);
+            q->mr[i] = re * q->winM[i];
+            q->mi[i] = im * q->winM[i];
+            if (re != 0 || im != 0) nz = true;
+        }
+        if (!nz) continue;
+        q->fM.forward(q->mr, q->mi);
+        if (!any) { for (int i = 0; i < N; i++) q->Xr[i] = q->Xi[i] = 0; any = true; }
+        for (int d = ch.d0; d < ch.d1; d++) {
+            const int dst = (ch.kc + d) & (N - 1), src = d & (M - 1);
+            q->Xr[dst] += q->mr[src];
+            q->Xi[dst] += q->mi[src];
+        }
+    }
+    const int64_t start = (j - 1) * Nh;
+    if (any) {
+        q->fN.inverse(q->Xr, q->Xi);
+        const f32 sc = (f32)(q->D / N);
+        for (int i = 0; i < Nh; i++) {
+            q->est.put(start + i, *q->est.r(start + i) + q->Xr[i] * q->winN[i] * sc,
+                       *q->est.m(start + i) + q->Xi[i] * q->winN[i] * sc);
+        }
+        for (int i = Nh; i < N; i++) q->est.put(start + i, q->Xr[i] * q->winN[i] * sc, q->Xi[i] * q->winN[i] * sc);
+    } else {
+        for (int i = Nh; i < N; i++) q->est.put(start + i, 0, 0);
+    }
+    q->estN = j * Nh;
+    q->sFrame++;
+}
+
+int iq_process(Othr *o, int n) {
+    Iq *q = o->q;
+    const f64 a = 1.0 / o->fs;
+    int done = 0;
+    while (done < n) {
+        int c = n - done;
+        if (c > q->Nh) c = q->Nh;
+        for (int i = 0; i < c; i++) {
+            q->x.put(q->t, o->in[done + i], o->inq[done + i]);
+            q->t++;
+        }
+        while (q->t >= (q->aFrame + 1) * q->Nh) iq_analyse(o);
+        while (q->t >= (q->sFrame + 1) * q->Nh + q->delay) iq_synthesise(o);
+        for (int i = 0; i < c; i++) {
+            const int64_t idx = q->t - c + i - o->latency;
+            f32 dr = 0, di = 0, yr = 0, yi = 0;
+            if (idx >= 0) {
+                dr = *q->x.r(idx);
+                di = *q->x.m(idx);
+                yr = dr;
+                yi = di;
+                if (idx < q->estN) { yr -= *q->est.r(idx); yi -= *q->est.m(idx); }
+            }
+            o->pin += ((f64)dr * dr + (f64)di * di - o->pin) * a;
+            o->pout += ((f64)yr * yr + (f64)yi * yi - o->pout) * a;
+            o->out[done + i] = yr;
+            o->outq[done + i] = yi;
+        }
+        done += c;
+    }
+    o->t = q->t;
+    return n;
+}
+
+/* The i-th radar being tracked, in either mode. */
+const Core *radar_core(const Othr *o, int i, const Channel **chp) {
+    if (chp) *chp = 0;
+    if (!o->supported) return 0;
+    if (!o->iq) return i == 0 && o->core->locked ? o->core : 0;
+    for (int c = 0; c < NCH; c++) {
+        const Channel &ch = o->q->ch[c];
+        if (!ch.core || !ch.core->locked) continue;
+        if (i-- == 0) { if (chp) *chp = &ch; return ch.core; }
+    }
+    return 0;
+}
+
+} // namespace
+
+/* -------------------------------------------------------------------- API */
+
+extern "C" {
+
+int othr_abi(void) { return OTHR_ABI_VERSION; }
+
+static Othr *create(float fsf, int iq, float lookahead_s, int weight_ahead, int past, int passes) {
+    Othr *o = alloc<Othr>(1);
+    if (!o) return 0;
+    const f64 fs = fsf;
+    o->fs = fs;
+    o->iq = iq;
+    o->in = alloc<f32>(OTHR_MAX_BLOCK);
+    o->inq = alloc<f32>(OTHR_MAX_BLOCK);
+    o->out = alloc<f32>(OTHR_MAX_BLOCK);
+    o->outq = alloc<f32>(OTHR_MAX_BLOCK);
+    if (!o->in || !o->inq || !o->out || !o->outq) return 0;
+    o->gain = 1;
+    passes = passes == 1 ? 1 : 2;
+
+    if (iq) {
+        o->supported = fs >= 8000 && fs <= 400000;
+        if (!o->supported) return o;
+        return iq_init(o, lookahead_s, weight_ahead, past, passes) ? o : 0;
+    }
+
+    o->supported = fs >= 8000 && fs <= 24000;
+    if (!o->supported) return o;
+    o->core = alloc<Core>(1);
+    if (!o->core || !core_init(o->core, fs, lookahead_s, weight_ahead, past, passes, AUDIO_EDGES, false)) return 0;
 
     /* Hilbert transformer: odd taps of 2/(pi m), Blackman-windowed. */
     o->hd = (int)(0.0106 * fs + 0.5);
@@ -844,70 +1353,34 @@ Othr *othr_create_ex(float fsf, float lookahead_s, int weight_ahead, int past, i
         /* stored reversed, so the filter is a plain dot product over x */
         o->hil[o->hd - m] = (f32)v;
     }
-
-    o->latency = o->hd + o->passes * (o->combAhead + (2 + weight_ahead) * o->hop) + 1;
-
-    const int big = pow2_at_least(3.0 * fs);
-    const int small = pow2_at_least(1.5 * fs);
+    o->latency = o->hd + o->core->latency;
     o->xsize = (uint32_t)pow2_at_least(o->latency + 2 * o->hd + 8);
     o->xmask = o->xsize - 1;
     o->x = alloc<f32>(2 * (size_t)o->xsize);
-    if (!o->x || !o->z.init(big)) return 0;
-
-    o->win = alloc<f32>(o->n);
-    o->fr = alloc<f32>(o->n);
-    o->fi = alloc<f32>(o->n);
-    o->Zr = alloc<f32>((size_t)ZFRAMES * o->n);
-    o->Zi = alloc<f32>((size_t)ZFRAMES * o->n);
-    o->zid = alloc<int64_t>(ZFRAMES);
-    if (!o->win || !o->fr || !o->fi || !o->Zr || !o->Zi || !o->zid || !o->fft.init(o->n)) return 0;
-    for (int i = 0; i < ZFRAMES; i++) o->zid[i] = -1;
-    for (int i = 0; i < o->n; i++) {
-        f64 s, c;
-        sincos(2 * PI * i / o->n, s, c);
-        o->win[i] = (f32)xsqrt(0.5 * (1 - c)); /* root of a periodic Hann: overlap-adds to one */
-    }
-    for (int p = 0; p < 2; p++) {
-        if (!stage_init(o, o->st[p], small)) return 0;
-    }
-
-    /* tracker */
-    o->step = (int)(0.25 * fs);
-    o->acqW = (int)(0.5 * fs);
-    o->holdW = (int)(2.0 * fs);
-    o->lneed = (int)(8.05 * fs / RATE_MIN) + 32;
-    o->acqN = pow2_at_least(o->acqW + 2.5 * fs / RATE_MIN + 16);
-    o->holdN = pow2_at_least(o->holdW + o->lneed);
-    o->jr = alloc<f32>(o->holdN);
-    o->ji = alloc<f32>(o->holdN);
-    o->p2 = alloc<f32>(o->holdN / 2);
-    o->fullR = alloc<f32>(o->lneed);
-    o->fullI = alloc<f32>(o->lneed);
-    o->scratch = alloc<f32>(o->lneed);
-    if (!o->jr || !o->ji || !o->p2 || !o->fullR || !o->fullI || !o->scratch) return 0;
-    for (int b = 0; b < NBANDS; b++) {
-        o->mag[b] = alloc<f32>(o->lneed);
-        if (!o->mag[b]) return 0;
-    }
-    if (!o->fftA.init(o->acqN) || !o->fftH.init(o->holdN)) return 0;
-    return o;
+    return o->x ? o : 0;
 }
 
-Othr *othr_create(float fs) { return othr_create_ex(fs, 0.2f, 1, 8, 2); }
+Othr *othr_create_ex(float fs, float lookahead_s, int weight_ahead, int past, int passes) {
+    return create(fs, 0, lookahead_s, weight_ahead, past, passes);
+}
+
+Othr *othr_create(float fs) { return create(fs, 0, 0.2f, 1, 8, 2); }
+
+Othr *othr_create_iq_ex(float fs, float lookahead_s, int weight_ahead, int past, int passes) {
+    return create(fs, 1, lookahead_s, weight_ahead, past, passes);
+}
+
+Othr *othr_create_iq(float fs) { return create(fs, 1, 0.2f, 1, 8, 2); }
 
 float *othr_in(Othr *o) { return o->in; }
+float *othr_in_q(Othr *o) { return o->inq; }
 float *othr_out(Othr *o) { return o->out; }
+float *othr_out_q(Othr *o) { return o->outq; }
 
 void othr_reset(Othr *o) {
     if (!o->supported) return;
-    if (o->locked) o->unlockT = o->t;
-    o->locked = 0;
-    o->cand = 0;
-    o->count = 0;
-    o->miss = 0;
-    o->jobKind = 0;
-    o->score = 0;
-    o->lastP = 0;
+    if (!o->iq) { core_reset(o->core); return; }
+    for (int c = 0; c < NCH; c++) if (o->q->ch[c].core) core_reset(o->q->ch[c].core);
 }
 
 void othr_set(Othr *o, int id, float v) {
@@ -915,17 +1388,44 @@ void othr_set(Othr *o, int id, float v) {
 }
 
 float othr_get(Othr *o, int id) {
+    const Core *c = radar_core(o, 0, 0);
     switch (id) {
         case OTHR_GET_LATENCY: return (float)o->latency;
-        case OTHR_GET_LOCKED: return (float)o->locked;
-        case OTHR_GET_RATE_HZ: return o->locked && o->period > 0 ? (float)(o->fs / o->period) : 0;
-        case OTHR_GET_SCORE: return (float)o->score;
+        case OTHR_GET_LOCKED: return c ? 1.0f : 0.0f;
+        case OTHR_GET_RATE_HZ: return othr_radar(o, 0, OTHR_RADAR_RATE_HZ);
+        case OTHR_GET_SCORE: return o->supported && !o->iq ? (float)o->core->score : othr_radar(o, 0, OTHR_RADAR_SCORE);
         case OTHR_GET_IN_POWER: return (float)o->pin;
         case OTHR_GET_OUT_POWER: return (float)o->pout;
-        case OTHR_GET_LOCKED_S: return o->locked ? (float)((o->t - o->lockT) / o->fs) : 0;
+        case OTHR_GET_LOCKED_S: return othr_radar(o, 0, OTHR_RADAR_LOCKED_S);
         case OTHR_GET_SUPPORTED: return (float)o->supported;
         case OTHR_GET_MAKEUP_GAIN: return (float)o->gain;
-        case OTHR_GET_LOCKS: return (float)o->locks;
+        case OTHR_GET_LOCKS: {
+            if (!o->supported) return 0;
+            if (!o->iq) return (float)o->core->locks;
+            int64_t n = 0;
+            for (int k = 0; k < NCH; k++) if (o->q->ch[k].core) n += o->q->ch[k].core->locks;
+            return (float)n;
+        }
+        case OTHR_GET_RADARS: {
+            int n = 0;
+            while (radar_core(o, n, 0)) n++;
+            return (float)n;
+        }
+        case OTHR_GET_IQ: return (float)o->iq;
+    }
+    return 0;
+}
+
+float othr_radar(Othr *o, int i, int field) {
+    const Channel *ch;
+    const Core *c = radar_core(o, i, &ch);
+    if (!c) return 0;
+    switch (field) {
+        case OTHR_RADAR_RATE_HZ: return c->period > 0 ? (float)(c->fs / c->period) : 0;
+        case OTHR_RADAR_SCORE: return (float)c->score;
+        case OTHR_RADAR_LOCKED_S: return (float)((c->zN - c->lockT) / c->fs);
+        case OTHR_RADAR_CENTRE_HZ: return ch ? (float)(0.5 * (ch->lo + ch->hi)) : 0;
+        case OTHR_RADAR_WIDTH_HZ: return ch ? (float)ch->bw : 0;
     }
     return 0;
 }
@@ -933,15 +1433,17 @@ float othr_get(Othr *o, int id) {
 int othr_process(Othr *o, int n) {
     if (n < 0 || n > OTHR_MAX_BLOCK) return -1;
     if (!o->supported) {
-        for (int i = 0; i < n; i++) o->out[i] = o->in[i];
+        for (int i = 0; i < n; i++) { o->out[i] = o->in[i]; o->outq[i] = o->inq[i]; }
         return n;
     }
-    const Stage &last = o->st[o->passes - 1];
+    if (o->iq) return iq_process(o, n);
+
+    Core *core = o->core;
     const f64 a = 1.0 / o->fs; /* one-second level smoothing */
     int done = 0;
     while (done < n) {
         int c = n - done;
-        if (c > o->hop) c = o->hop;
+        if (c > core->hop) c = core->hop;
         for (int i = 0; i < c; i++) {
             const f32 v = o->in[done + i];
             const uint32_t k = (uint32_t)o->t & o->xmask;
@@ -954,30 +1456,19 @@ int othr_process(Othr *o, int n) {
                 f32 acc = 0;
                 const int len = 2 * o->hd + 1;
                 for (int j = 0; j < len; j++) acc += h[j] * xs[j];
-                o->z.put(zi, xs[o->hd], acc);
-                o->zN = zi + 1;
+                core_push(core, xs[o->hd], acc);
             }
         }
-        advance(o);
-
-        o->sinceStep += c;
-        if (o->sinceStep >= o->step && !o->jobKind) {
-            o->sinceStep = 0;
-            start_job(o);
-            /* Looking for a radar is five small transforms: do them now, and
-             * the answer is a fifth of a second sooner. Holding one is five
-             * large ones, a slice at a time. */
-            while (o->jobKind == 1) run_job_slice(o);
-        } else {
-            run_job_slice(o);
-        }
+        core_run(core, c);
 
         for (int i = 0; i < c; i++) {
             const int64_t idx = o->t - c + i - o->latency;
             f32 dry = 0, y = 0;
             if (idx >= 0) {
+                f32 er, ei;
+                core_estimate(core, idx, er, ei);
                 dry = o->x[(uint32_t)idx & o->xmask];
-                y = dry - (idx < last.outN ? *last.out.r(idx) : 0);
+                y = dry - er;
             }
             o->pin += ((f64)dry * dry - o->pin) * a;
             o->pout += ((f64)y * y - o->pout) * a;

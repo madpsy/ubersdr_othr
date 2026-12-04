@@ -15,6 +15,8 @@
 //     once, and afterwards the output is the input again.
 //   * **The two builds agree**, bit for bit, and with the native one if
 //     dist/othr_cli has been built.
+//   * **IQ**: the same, on a complex stream, with two radars in the band at
+//     once; and a repeating signal too narrow to be a radar is not touched.
 //
 // These are synthetic, so they run anywhere. The measurements against real
 // radars are in README.md.
@@ -216,6 +218,104 @@ t('the two builds, and the native one, agree bit for bit', async () => {
     const nb = fs.readFileSync(fout);
     fs.unlinkSync(fin); fs.unlinkSync(fout);
     assert.deepStrictEqual(Array.from(new Float32Array(nb.buffer, nb.byteOffset, nb.length >> 2)), Array.from(a.out));
+});
+
+// ── IQ ───────────────────────────────────────────────────────────────────────
+
+const IQ_RATE = 48000;
+
+// Complex noise, flat across the band.
+function iqNoise(n, amp) {
+    const i = new Float32Array(n), q = new Float32Array(n);
+    for (let k = 0; k < n; k++) { i[k] = amp * rnd(); q[k] = amp * rnd(); }
+    return { i, q };
+}
+
+// A sweep `width` Hz wide about `centre`, `rate` times a second: an FMCW radar
+// as an IQ stream sees it.
+function iqRadar(n, rate, centre, width, amp, from = 0, to = n) {
+    const i = new Float32Array(n), q = new Float32Array(n);
+    const T = 1 / rate;
+    for (let k = from; k < to; k++) {
+        const t = k / IQ_RATE, u = (t % T) / T;
+        const ph = 2 * Math.PI * (centre * t + (-width / 2) * u * T + 0.5 * width * u * u * T);
+        i[k] = amp * Math.cos(ph);
+        q[k] = amp * Math.sin(ph);
+    }
+    return { i, q };
+}
+
+const iqAdd = (a, b) => ({ i: add(a.i, b.i), q: add(a.q, b.q) });
+
+async function runIQ(x, opts = {}) {
+    const p = await create(IQ_RATE, { ...opts, iq: true });
+    const lat = p.latencySamples, n = x.i.length, total = n + lat;
+    const oi = new Float32Array(total + 1024), oq = new Float32Array(total + 1024);
+    const bi = new Float32Array(1024), bq = new Float32Array(1024), bo = new Float32Array(1024), bp = new Float32Array(1024);
+    const log = [];
+    for (let pos = 0; pos < total; pos += 1024) {
+        bi.fill(0); bq.fill(0);
+        if (pos < n) { bi.set(x.i.subarray(pos, Math.min(pos + 1024, n))); bq.set(x.q.subarray(pos, Math.min(pos + 1024, n))); }
+        p.processIQ(bi, bq, bo, bp);
+        oi.set(bo, pos); oq.set(bp, pos);
+        log.push({ t: (pos + 1024) / IQ_RATE, radars: p.status().radars });
+    }
+    return { i: oi.subarray(lat, lat + n), q: oq.subarray(lat, lat + n), p, log };
+}
+
+// What is left that should not be there, against what should: `clean` is the
+// stream without the radars.
+function iqSnr(out, clean, from, to) {
+    let err = 0, sig = 0;
+    for (let k = from; k < to; k++) {
+        err += (out.i[k] - clean.i[k]) ** 2 + (out.q[k] - clean.q[k]) ** 2;
+        sig += clean.i[k] ** 2 + clean.q[k] ** 2;
+    }
+    return db(sig / err);
+}
+
+t('IQ: with no radar the output is the input, delayed, exactly', async () => {
+    const n = 6 * IQ_RATE;
+    const x = iqNoise(n, 0.1);
+    const { i, q, p, log } = await runIQ(x);
+    assert.ok(p.supported && p.latencySamples > 0.4 * IQ_RATE && p.latencySamples < 0.8 * IQ_RATE, `latency ${p.latencySamples}`);
+    assert.ok(log.every((l) => l.radars.length === 0));
+    for (let k = 0; k < n; k++) { assert.strictEqual(i[k], x.i[k], `I ${k}`); assert.strictEqual(q[k], x.q[k], `Q ${k}`); }
+});
+
+t('IQ: two radars at once, each found where it is and removed', async () => {
+    const n = 10 * IQ_RATE;
+    const clean = iqNoise(n, 0.02);
+    // each about 14 dB over the noise in its own band
+    const x = iqAdd(iqAdd(clean, iqRadar(n, 40, 8000, 12000, 0.07)), iqRadar(n, 50, -11000, 10000, 0.07));
+    const { i, q, p, log } = await runIQ(x);
+    const r = p.status().radars.slice().sort((a, b) => a.centreHz - b.centreHz);
+    assert.strictEqual(r.length, 2, JSON.stringify(r));
+    assert.ok(Math.abs(r[0].rateHz - 50) < 0.03 && Math.abs(r[0].centreHz + 11000) < 1500, JSON.stringify(r[0]));
+    assert.ok(Math.abs(r[1].rateHz - 40) < 0.03 && Math.abs(r[1].centreHz - 8000) < 1500, JSON.stringify(r[1]));
+    assert.ok(r[0].widthHz > 7000 && r[0].widthHz < 13000 && r[1].widthHz > 9000 && r[1].widthHz < 15000, JSON.stringify(r));
+    const first = log.find((l) => l.radars.length === 2);
+    assert.ok(first && first.t <= 2.5, `both locked at ${first && first.t}`);
+    const before = iqSnr(x, clean, 4 * IQ_RATE, n), after = iqSnr({ i, q }, clean, 4 * IQ_RATE, n);
+    assert.ok(before < -10, `before ${before}`);
+    assert.ok(after > 3 && after - before > 14, `after ${after.toFixed(1)} dB, from ${before.toFixed(1)}`);
+});
+
+t('IQ: a signal too narrow to be a radar is left alone', async () => {
+    const n = 6 * IQ_RATE;
+    // repeats 40 times a second, but 4 kHz wide: a data mode, not a radar
+    const x = iqAdd(iqNoise(n, 0.02), iqRadar(n, 40, 5000, 4000, 0.07));
+    const { i, p } = await runIQ(x);
+    assert.strictEqual(p.status().locks, 0);
+    for (let k = 0; k < n; k++) assert.strictEqual(i[k], x.i[k], `I ${k}`);
+});
+
+t('IQ: the two builds agree bit for bit', async () => {
+    const n = 6 * IQ_RATE;
+    const x = iqAdd(iqNoise(n, 0.02), iqRadar(n, 40, 3000, 12000, 0.07));
+    const a = await runIQ(x, { simd: true }), b = await runIQ(x, { simd: false });
+    assert.deepStrictEqual(Array.from(a.i), Array.from(b.i));
+    assert.deepStrictEqual(Array.from(a.q), Array.from(b.q));
 });
 
 chain.then(() => console.log(`\n${pass} passed`));
